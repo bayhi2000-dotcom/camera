@@ -2,154 +2,239 @@
 <html lang="th">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <title>กล้องจัดเฟรม</title>
 <style>
+*{box-sizing:border-box;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:#000;color:#fff;font-family:-apple-system,"Thonburi",sans-serif;text-align:center;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-canvas{width:100%;max-height:72vh;object-fit:contain;display:block}
-#msg{font-size:20px;min-height:56px;padding:12px}
-button{font:inherit;font-size:17px;border:0;border-radius:30px;padding:14px 20px;margin:4px;background:#333;color:#fff}
-#shot{background:#f2b632;color:#000}
+canvas{display:block;margin:auto;width:min(100vw,calc((100vh - 250px)*.75));aspect-ratio:3/4;touch-action:none}
+#msg{color:#ffd60a;font-size:15px;min-height:36px;padding:8px}
+.row{display:flex;justify-content:center;align-items:center;gap:10px;margin:6px}
+button{font:inherit;color:#fff;background:#222;border:0;border-radius:22px;min-width:44px;height:44px;padding:0 14px}
+button.on{color:#ffd60a}
+#shot{width:72px;height:72px;border-radius:50%;background:#fff;border:4px solid #000;box-shadow:0 0 0 3px #fff;margin:0 28px}
 </style>
 </head>
 <body>
-<canvas id="view"></canvas>
-<div id="msg">กด “เปิดกล้อง” เพื่อเริ่ม</div>
-<button id="start">เปิดกล้อง</button>
-<button id="scan" disabled>จัดเฟรม</button>
-<button id="shot" disabled>ถ่ายรูป</button>
+<canvas id="view" width="720" height="960"></canvas>
+<div id="msg">กดปุ่มกลมเพื่อเปิดกล้อง</div>
+<div class="row" id="zooms"><button data-z="1" class="on">1x</button><button data-z="1.5">1.5x</button><button data-z="2">2x</button><button data-z="3">3x</button></div>
+<div class="row"><button id="look">สีจริง</button><button id="shot" aria-label="ถ่ายรูป"></button><button id="scan" aria-label="หาช็อต">✦</button></div>
+<div class="row"><button id="frame">กรอบขาว: ปิด</button></div>
 <video id="video" playsinline muted hidden></video>
-
-<script type="module">
+<script>
 const $ = id => document.getElementById(id);
 const video = $('video'), view = $('view'), ctx = view.getContext('2d');
-const say = t => $('msg').textContent = t;
-const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const say = t => { if ($('msg').textContent !== t) $('msg').textContent = t; };
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+const W = 720, H = 960;
+const LOOKS = [['สีจริง'],['Cine','#0a6c74','#ff9a4a',.45],['Honey','#ffb347','#ffd9a0',.5],['Film','#3b3355','#f2d3b0',.4]];
+let look = 0, white = false, started = false;
+let zoom = 1, goal = 1, cx = .5, cy = .5, gx = .5, gy = .5;  // ซูมและจุดกลางภาพ
+let shot = null, ori = null, drag = null;
 
-let detector, objects = [], subject = null, target = null;
-let zoom = 1, goal = 1, anchor = {x:.5, y:.5}, lastSeen = 0, lastTime = -1;
-
-// ส่วนของภาพจากกล้องที่แสดงอยู่ (ซูมแบบครอป)
-function crop() {
-  const w = video.videoWidth / zoom, h = video.videoHeight / zoom;
-  return {x: anchor.x * (video.videoWidth - w), y: anchor.y * (video.videoHeight - h), w, h};
+// ส่วน 3:4 ของภาพกล้อง
+function base() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const w = Math.min(vw, vh*.75), h = w/.75;
+  return {x:(vw-w)/2, y:(vh-h)/2, w, h};
+}
+function crop(z=zoom, x=cx, y=cy) {
+  const b = base(), w = b.w/z, h = b.h/z;
+  return {x:b.x + clamp(x*b.w - w/2, 0, b.w-w), y:b.y + clamp(y*b.h - h/2, 0, b.h-h), w, h};
 }
 
-// ตำแหน่งวัตถุเทียบกับจอ (0 ถึง 1)
-function onScreen(o) {
-  const c = crop(), b = o.boundingBox;
-  return {x:(b.originX + b.width/2 - c.x)/c.w, y:(b.originY + b.height/2 - c.y)/c.h,
-          w:b.width/c.w, h:b.height/c.h, name:o.categories[0].categoryName, raw:b};
+// ทิศของกล้องจากเซนเซอร์ (ขวา บน หน้า)
+addEventListener('deviceorientation', e => {
+  if (e.beta == null) return;
+  const k = Math.PI/180, a = e.alpha*k, b = e.beta*k, g = e.gamma*k;
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cg = Math.cos(g), sg = Math.sin(g);
+  ori = {r:[ca*cg-sa*sb*sg, cg*sa+ca*sb*sg, -cb*sg],
+         u:[-cb*sa, ca*cb, sb],
+         f:[-(ca*sg+cg*sa*sb), -(sa*sg-ca*cg*sb), -(cb*cg)]};
+});
+const dot = (a,b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const focal = () => .75*Math.max(video.videoWidth, video.videoHeight);  // ค่าประมาณเลนส์หลัก
+
+// ล็อกจุดเป้าหมาย (x,y เป็นสัดส่วนของภาพ 3:4 เต็ม)
+function lock(x, y, z) {
+  const b = base(), F = focal();
+  shot = {x, y, z, ok:0, done:false, dir:null};
+  if (ori) {
+    const tx = (x-.5)*b.w/F, ty = -(y-.5)*b.h/F;
+    shot.dir = [0,1,2].map(i => ori.f[i] + ori.r[i]*tx + ori.u[i]*ty);
+  }
+  zoom = goal = 1; cx = cy = gx = gy = .5; mark();
+}
+function project() {
+  if (!shot.dir || !ori) return shot;
+  const d = dot(shot.dir, ori.f);
+  if (d <= 0) return {x:2, y:2};
+  const b = base(), F = focal();
+  return {x:.5 + F*dot(shot.dir, ori.r)/d/b.w, y:.5 - F*dot(shot.dir, ori.u)/d/b.h};
 }
 
-$('start').onclick = async () => {
+// หาองค์ประกอบภาพ: จุดเด่น (สีสด แสง เส้นขอบ) เส้นขอบฟ้า และกฎสามส่วน
+function findShot() {
+  const w = 60, h = 80, c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d', {willReadFrequently:true}), b = base();
+  x.drawImage(video, b.x, b.y, b.w, b.h, 0, 0, w, h);
+  const d = x.getImageData(0,0,w,h).data, L = [], S = [], rows = new Array(h).fill(0);
+  for (let i=0; i<w*h; i++) L[i] = .3*d[4*i] + .6*d[4*i+1] + .1*d[4*i+2];
+  let mean = L.reduce((a,v) => a+v, 0)/L.length;
+  for (let j=0; j<h; j++) for (let i=0; i<w; i++) {
+    const k = j*w+i, p = 4*k;
+    const sat = Math.max(d[p],d[p+1],d[p+2]) - Math.min(d[p],d[p+1],d[p+2]);
+    const ex = i<w-1 ? Math.abs(L[k+1]-L[k]) : 0, ey = j<h-1 ? Math.abs(L[k+w]-L[k]) : 0;
+    S[k] = .5*sat + .3*Math.abs(L[k]-mean) + ex + ey + 1;
+    rows[j] += ey;
+  }
+  const total = S.reduce((a,v) => a+v, 0);
+  let hz = 10; for (let j=10; j<70; j++) if (rows[j] > rows[hz]) hz = j;
+  const strong = rows[hz]/w > 12;
+  let best = null;
+  for (const z of [1.3, 1.6, 2, 2.5]) {
+    const cw = Math.round(w/z), ch = Math.round(h/z);
+    for (let y0=0; y0<=h-ch; y0+=3) for (let x0=0; x0<=w-cw; x0+=3) {
+      let sum = 0, mx = 0, my = 0, edge = 0;
+      for (let j=0; j<ch; j++) for (let i=0; i<cw; i++) {
+        const v = S[(y0+j)*w+x0+i];
+        sum += v; mx += v*i; my += v*j;
+        if (i<2 || i>=cw-2 || j<2 || j>=ch-2) edge += v;
+      }
+      const nx = mx/sum/cw, ny = my/sum/ch;
+      const thirds = Math.min(Math.abs(nx-.37), Math.abs(nx-.63), Math.abs(nx-.5)) + Math.min(Math.abs(ny-.4), Math.abs(ny-.6));
+      let score = (sum/total)*z*z - .8*thirds - .5*edge/sum - .06*z;
+      if (strong && hz > y0 && hz < y0+ch) {
+        const t = (hz-y0)/ch;
+        score += .25 - Math.min(Math.abs(t-.33), Math.abs(t-.7));
+      }
+      if (!best || score > best.score) best = {score, z, x:(x0+cw/2)/w, y:(y0+ch/2)/h};
+    }
+  }
+  return best;
+}
+
+function mark() {
+  document.querySelectorAll('#zooms button').forEach(e => e.classList.toggle('on', Math.abs(e.dataset.z - goal) < .05));
+  $('scan').textContent = shot ? '✕' : '✦';
+}
+function reset() { shot = null; goal = 1; gx = gy = .5; mark(); say('กด ✦ หาช็อต หรือลากกรอบบนภาพเอง'); }
+
+function grade(g, w, h) {
+  const l = LOOKS[look]; if (!l[1]) return;
+  const gr = g.createLinearGradient(0, h, 0, 0);
+  gr.addColorStop(0, l[1]); gr.addColorStop(1, l[2]);
+  g.save(); g.globalCompositeOperation = 'soft-light'; g.globalAlpha = l[3];
+  g.fillStyle = gr; g.fillRect(0,0,w,h); g.restore();
+}
+
+function box(x, y, w, h, color) {
+  ctx.strokeStyle = color; ctx.lineWidth = 5; ctx.beginPath();
+  ctx.roundRect ? ctx.roundRect(x, y, w, h, 18) : ctx.rect(x, y, w, h);
+  ctx.stroke();
+}
+
+function guide() {
+  if (shot.done) return say('ได้เฟรมแล้ว ถ่ายได้เลย');
+  const p = project(), dx = p.x-.5, dy = p.y-.5, dist = Math.hypot(dx, dy);
+  const ok = dist < .045, color = ok ? '#4cd964' : '#ffd60a';
+  const size = 1/shot.z, px = clamp(p.x, .08, .92)*W, py = clamp(p.y, .08, .92)*H;
+  box(px - size*W/2, py - size*H/2, size*W, size*H, color);
+  ctx.setLineDash([10,10]); ctx.beginPath(); ctx.moveTo(W/2, H/2); ctx.lineTo(px, py); ctx.stroke(); ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(W/2-18,H/2); ctx.lineTo(W/2+18,H/2); ctx.moveTo(W/2,H/2-18); ctx.lineTo(W/2,H/2+18); ctx.stroke();
+  if (!shot.dir) {  // ไม่มีเซนเซอร์: ซูมไปที่กรอบเลย
+    if (!shot.ok) shot.ok = performance.now();
+    if (performance.now() - shot.ok > 700) { goal = shot.z; gx = shot.x; gy = shot.y; shot.done = true; mark(); }
+    return say('กำลังจัดเฟรม…');
+  }
+  if (ok) {
+    if (!shot.ok) shot.ok = performance.now();
+    if (performance.now() - shot.ok > 350) { goal = shot.z; shot.done = true; mark(); }
+    return say('ดีมาก ถือนิ่งๆ แบบนั้น');
+  }
+  shot.ok = 0;
+  say(Math.abs(dx) > Math.abs(dy) ? (dx>0 ? 'หันกล้องไปทางขวา →' : '← หันกล้องไปทางซ้าย')
+                                  : (dy>0 ? 'กดกล้องลง ↓' : 'เงยกล้องขึ้น ↑'));
+}
+
+let last = 0;
+function loop(t) {
+  requestAnimationFrame(loop);
+  if (!video.videoWidth) return;
+  const k = 1 - Math.exp(-Math.min(t-last, 100)/220); last = t;  // ซูมนุ่มเท่ากันทุกเฟรมเรต
+  zoom += (goal-zoom)*k; cx += (gx-cx)*k; cy += (gy-cy)*k;
+  const c = crop();
+  ctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, W, H);
+  grade(ctx, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,.25)'; ctx.lineWidth = 1; ctx.beginPath();
+  for (const i of [1,2]) { ctx.moveTo(W*i/3,0); ctx.lineTo(W*i/3,H); ctx.moveTo(0,H*i/3); ctx.lineTo(W,H*i/3); }
+  ctx.stroke();
+  if (drag) box(Math.min(drag.x0,drag.x), Math.min(drag.y0,drag.y), Math.abs(drag.x-drag.x0), Math.abs(drag.y-drag.y0), '#ffd60a');
+  else if (shot) guide();
+}
+
+async function start() {
+  if (window.DeviceOrientationEvent?.requestPermission) {
+    try { await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  }
   try {
-    say('กำลังเปิดกล้อง…');
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       video:{facingMode:'environment', width:{ideal:1920}, height:{ideal:1440}}});
     await video.play();
-    $('shot').disabled = false;
-    $('start').hidden = true;
-    loop();
-  } catch (e) { say('เปิดกล้องไม่ได้ ให้เปิดผ่านลิงก์ https ใน Safari แล้วกดอนุญาตกล้อง'); return; }
-  try {
-    say('กำลังโหลดตัวตรวจจับ…');
-    const {ObjectDetector, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
-    detector = await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(CDN + '/wasm'), {
-      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite'},
-      runningMode:'VIDEO', scoreThreshold:.4, maxResults:5});
-    $('scan').disabled = false;
-    say('เล็งไปที่ตัวแบบ แล้วกด “จัดเฟรม” หรือแตะที่ตัวแบบ');
-  } catch (e) { say('โหลดตัวตรวจจับไม่ได้ ลองเช็กอินเทอร์เน็ตแล้วเปิดใหม่'); }
+    started = true; reset(); requestAnimationFrame(loop);
+  } catch (e) { say('เปิดกล้องไม่ได้ ให้เปิดลิงก์ใน Safari แล้วอนุญาตกล้อง'); }
+}
+
+$('scan').onclick = () => {
+  if (!started) return start();
+  if (shot) return reset();
+  zoom = goal = 1; cx = cy = gx = gy = .5;
+  say('กำลังหาช็อต…');
+  setTimeout(() => { const s = findShot(); lock(s.x, s.y, s.z); }, 350);
 };
 
-function lock(tap) {
-  zoom = goal = 1; anchor = {x:.5, y:.5};
-  const list = objects.map(onScreen);
-  if (!list.length) return say('ยังไม่เจอตัวแบบ ลองขยับเข้าใกล้หรือหาที่สว่างขึ้น');
-  const score = s => tap ? -Math.hypot(s.x-tap.x, s.y-tap.y) : s.w*s.h*(s.name==='person' ? 3 : 1);
-  subject = list.sort((a,b) => score(b)-score(a))[0];
-  // จุดตัดกฎสามส่วนที่ใกล้ที่สุด ถ้าเป็นคนให้อยู่ค่อนลงมาเล็กน้อย
-  target = {x: subject.x < .5 ? 1/3 : 2/3,
-            y: subject.name==='person' ? .55 : (subject.y < .5 ? 1/3 : 2/3)};
-  lastSeen = performance.now();
-}
-$('scan').onclick = () => lock();
-view.onclick = e => {
-  if (!detector) return;
-  const r = view.getBoundingClientRect();
-  const s = Math.min(r.width/view.width, r.height/view.height);
-  lock({x:(e.clientX - r.left - (r.width - view.width*s)/2)/(view.width*s),
-        y:(e.clientY - r.top - (r.height - view.height*s)/2)/(view.height*s)});
+// ลากกรอบเอง
+const point = e => { const r = view.getBoundingClientRect(); return {x:(e.clientX-r.left)/r.width*W, y:(e.clientY-r.top)/r.height*H}; };
+view.onpointerdown = e => {
+  if (!started) return;
+  if (shot) reset();
+  zoom = goal = 1; cx = cy = gx = gy = .5;
+  const p = point(e); drag = {x0:p.x, y0:p.y, x:p.x, y:p.y}; view.setPointerCapture(e.pointerId);
 };
+view.onpointermove = e => { if (drag) Object.assign(drag, point(e)); };
+view.onpointerup = () => {
+  if (!drag) return;
+  const w = Math.abs(drag.x-drag.x0)/W, h = Math.abs(drag.y-drag.y0)/H;
+  if (w > .08 || h > .08) lock((drag.x+drag.x0)/2/W, (drag.y+drag.y0)/2/H, clamp(1/Math.max(w,h), 1, 3));
+  drag = null;
+};
+view.onpointercancel = () => drag = null;
 
-function guide() {
-  // ตามตัวแบบ: เลือกวัตถุชนิดเดียวกันที่อยู่ใกล้ตำแหน่งเดิมที่สุด
-  const near = objects.map(onScreen).filter(s => s.name===subject.name)
-    .sort((a,b) => Math.hypot(a.x-subject.x,a.y-subject.y) - Math.hypot(b.x-subject.x,b.y-subject.y))[0];
-  if (!near || Math.hypot(near.x-subject.x, near.y-subject.y) > .3) {
-    if (performance.now() - lastSeen > 1500) { subject = null; zoom = goal = 1; say('ตัวแบบหลุดเฟรม กด “จัดเฟรม” ใหม่'); }
-    return;
-  }
-  subject = near; lastSeen = performance.now();
-  const dx = subject.x - target.x, dy = subject.y - target.y;
-  const ok = Math.abs(dx) < .06 && Math.abs(dy) < .06;
-  const W = view.width, H = view.height;
-
-  // กรอบเป้าหมาย: หันกล้องให้จุดกลางจอไปอยู่กลางกรอบ
-  ctx.lineWidth = W/150;
-  ctx.strokeStyle = ok ? '#4cd964' : '#f2b632';
-  ctx.strokeRect((dx+.15)*W, (dy+.15)*H, .7*W, .7*H);
-  ctx.beginPath(); ctx.arc(W/2, H/2, W/40, 0, 7); ctx.stroke();
-  ctx.beginPath(); ctx.arc((.5+dx)*W, (.5+dy)*H, W/80, 0, 7); ctx.stroke();
-
-  if (ok) {
-    if (zoom === 1 && goal === 1) {
-      anchor = {...target};
-      const want = subject.name==='person' ? .7 : .5;
-      goal = Math.min(2.5, Math.max(1, want / Math.max(subject.w, subject.h)));
-    }
-    say(Math.abs(goal-zoom) < .03 ? 'ได้เฟรมแล้ว กดถ่ายได้เลย' : 'ถือนิ่งๆ กำลังซูม…');
-  } else {
-    const tips = [];
-    if (Math.abs(dx) >= .06) tips.push(dx > 0 ? 'หันขวา →' : '← หันซ้าย');
-    if (Math.abs(dy) >= .06) tips.push(dy > 0 ? 'ก้มลง ↓' : 'เงยขึ้น ↑');
-    say(tips.join('   '));
-  }
-}
-
-function loop() {
-  requestAnimationFrame(loop);
-  if (!video.videoWidth || video.currentTime === lastTime) return;
-  lastTime = video.currentTime;
-  if (view.width !== video.videoWidth || view.height !== video.videoHeight) {
-    view.width = video.videoWidth; view.height = video.videoHeight; subject = null; zoom = goal = 1;
-  }
-  zoom += (goal - zoom) * .08;
-  const c = crop(), W = view.width, H = view.height;
-  ctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, W, H);
-  ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 2;
-  for (const i of [1,2]) {
-    ctx.beginPath(); ctx.moveTo(W*i/3, 0); ctx.lineTo(W*i/3, H);
-    ctx.moveTo(0, H*i/3); ctx.lineTo(W, H*i/3); ctx.stroke();
-  }
-  if (detector) objects = detector.detectForVideo(video, performance.now()).detections;
-  if (subject) guide();
-}
+document.querySelectorAll('#zooms button').forEach(e => e.onclick = () => { shot = null; goal = +e.dataset.z; mark(); });
+$('look').onclick = () => { look = (look+1)%LOOKS.length; $('look').textContent = LOOKS[look][0]; };
+$('frame').onclick = () => { white = !white; $('frame').textContent = 'กรอบขาว: ' + (white ? 'เปิด' : 'ปิด'); };
 
 $('shot').onclick = () => {
-  const c = crop(), out = document.createElement('canvas');
-  out.width = c.w; out.height = c.h;
-  out.getContext('2d').drawImage(video, c.x, c.y, c.w, c.h, 0, 0, out.width, out.height);
+  if (!started) return start();
+  const c = crop(), w = Math.round(c.w), h = Math.round(c.h);
+  const m = white ? Math.round(w*.045) : 0, foot = white ? Math.round(w*.12) : 0;
+  const pic = document.createElement('canvas'); pic.width = w; pic.height = h;
+  const p = pic.getContext('2d');
+  p.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, w, h); grade(p, w, h);
+  const out = document.createElement('canvas'); out.width = w+2*m; out.height = h+2*m+foot;
+  const o = out.getContext('2d');
+  o.fillStyle = '#fff'; o.fillRect(0,0,out.width,out.height); o.drawImage(pic, m, m);
+  if (white) {
+    o.fillStyle = '#999'; o.textAlign = 'center'; o.font = Math.round(w*.03) + 'px -apple-system';
+    o.fillText(new Date().toLocaleDateString('th-TH', {dateStyle:'long'}), out.width/2, h+2*m+foot*.45);
+  }
   out.toBlob(async blob => {
     const file = new File([blob], 'photo-' + Date.now() + '.jpg', {type:'image/jpeg'});
-    if (navigator.canShare?.({files:[file]})) {
-      try { await navigator.share({files:[file]}); } catch (e) {}
-    } else {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(file); a.download = file.name; a.click();
-    }
+    if (navigator.canShare?.({files:[file]})) { try { await navigator.share({files:[file]}); } catch (e) {} }
+    else { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); }
   }, 'image/jpeg', .95);
 };
 </script>
