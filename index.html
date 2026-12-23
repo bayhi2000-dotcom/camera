@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>กล้องจัดเฟรม</title>
+<style>
+body{margin:0;background:#000;color:#fff;font-family:-apple-system,"Thonburi",sans-serif;text-align:center;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+canvas{width:100%;max-height:72vh;object-fit:contain;display:block}
+#msg{font-size:20px;min-height:56px;padding:12px}
+button{font:inherit;font-size:17px;border:0;border-radius:30px;padding:14px 20px;margin:4px;background:#333;color:#fff}
+#shot{background:#f2b632;color:#000}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="msg">กด “เปิดกล้อง” เพื่อเริ่ม</div>
+<button id="start">เปิดกล้อง</button>
+<button id="scan" disabled>จัดเฟรม</button>
+<button id="shot" disabled>ถ่ายรูป</button>
+<video id="video" playsinline muted hidden></video>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('video'), view = $('view'), ctx = view.getContext('2d');
+const say = t => $('msg').textContent = t;
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+
+let detector, objects = [], subject = null, target = null;
+let zoom = 1, goal = 1, anchor = {x:.5, y:.5}, lastSeen = 0, lastTime = -1;
+
+// ส่วนของภาพจากกล้องที่แสดงอยู่ (ซูมแบบครอป)
+function crop() {
+  const w = video.videoWidth / zoom, h = video.videoHeight / zoom;
+  return {x: anchor.x * (video.videoWidth - w), y: anchor.y * (video.videoHeight - h), w, h};
+}
+
+// ตำแหน่งวัตถุเทียบกับจอ (0 ถึง 1)
+function onScreen(o) {
+  const c = crop(), b = o.boundingBox;
+  return {x:(b.originX + b.width/2 - c.x)/c.w, y:(b.originY + b.height/2 - c.y)/c.h,
+          w:b.width/c.w, h:b.height/c.h, name:o.categories[0].categoryName, raw:b};
+}
+
+$('start').onclick = async () => {
+  try {
+    say('กำลังเปิดกล้อง…');
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'environment', width:{ideal:1920}, height:{ideal:1440}}});
+    await video.play();
+    $('shot').disabled = false;
+    $('start').hidden = true;
+    loop();
+  } catch (e) { say('เปิดกล้องไม่ได้ ให้เปิดผ่านลิงก์ https ใน Safari แล้วกดอนุญาตกล้อง'); return; }
+  try {
+    say('กำลังโหลดตัวตรวจจับ…');
+    const {ObjectDetector, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
+    detector = await ObjectDetector.createFromOptions(await FilesetResolver.forVisionTasks(CDN + '/wasm'), {
+      baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite'},
+      runningMode:'VIDEO', scoreThreshold:.4, maxResults:5});
+    $('scan').disabled = false;
+    say('เล็งไปที่ตัวแบบ แล้วกด “จัดเฟรม” หรือแตะที่ตัวแบบ');
+  } catch (e) { say('โหลดตัวตรวจจับไม่ได้ ลองเช็กอินเทอร์เน็ตแล้วเปิดใหม่'); }
+};
+
+function lock(tap) {
+  zoom = goal = 1; anchor = {x:.5, y:.5};
+  const list = objects.map(onScreen);
+  if (!list.length) return say('ยังไม่เจอตัวแบบ ลองขยับเข้าใกล้หรือหาที่สว่างขึ้น');
+  const score = s => tap ? -Math.hypot(s.x-tap.x, s.y-tap.y) : s.w*s.h*(s.name==='person' ? 3 : 1);
+  subject = list.sort((a,b) => score(b)-score(a))[0];
+  // จุดตัดกฎสามส่วนที่ใกล้ที่สุด ถ้าเป็นคนให้อยู่ค่อนลงมาเล็กน้อย
+  target = {x: subject.x < .5 ? 1/3 : 2/3,
+            y: subject.name==='person' ? .55 : (subject.y < .5 ? 1/3 : 2/3)};
+  lastSeen = performance.now();
+}
+$('scan').onclick = () => lock();
+view.onclick = e => {
+  if (!detector) return;
+  const r = view.getBoundingClientRect();
+  const s = Math.min(r.width/view.width, r.height/view.height);
+  lock({x:(e.clientX - r.left - (r.width - view.width*s)/2)/(view.width*s),
+        y:(e.clientY - r.top - (r.height - view.height*s)/2)/(view.height*s)});
+};
+
+function guide() {
+  // ตามตัวแบบ: เลือกวัตถุชนิดเดียวกันที่อยู่ใกล้ตำแหน่งเดิมที่สุด
+  const near = objects.map(onScreen).filter(s => s.name===subject.name)
+    .sort((a,b) => Math.hypot(a.x-subject.x,a.y-subject.y) - Math.hypot(b.x-subject.x,b.y-subject.y))[0];
+  if (!near || Math.hypot(near.x-subject.x, near.y-subject.y) > .3) {
+    if (performance.now() - lastSeen > 1500) { subject = null; zoom = goal = 1; say('ตัวแบบหลุดเฟรม กด “จัดเฟรม” ใหม่'); }
+    return;
+  }
+  subject = near; lastSeen = performance.now();
+  const dx = subject.x - target.x, dy = subject.y - target.y;
+  const ok = Math.abs(dx) < .06 && Math.abs(dy) < .06;
+  const W = view.width, H = view.height;
+
+  // กรอบเป้าหมาย: หันกล้องให้จุดกลางจอไปอยู่กลางกรอบ
+  ctx.lineWidth = W/150;
+  ctx.strokeStyle = ok ? '#4cd964' : '#f2b632';
+  ctx.strokeRect((dx+.15)*W, (dy+.15)*H, .7*W, .7*H);
+  ctx.beginPath(); ctx.arc(W/2, H/2, W/40, 0, 7); ctx.stroke();
+  ctx.beginPath(); ctx.arc((.5+dx)*W, (.5+dy)*H, W/80, 0, 7); ctx.stroke();
+
+  if (ok) {
+    if (zoom === 1 && goal === 1) {
+      anchor = {...target};
+      const want = subject.name==='person' ? .7 : .5;
+      goal = Math.min(2.5, Math.max(1, want / Math.max(subject.w, subject.h)));
+    }
+    say(Math.abs(goal-zoom) < .03 ? 'ได้เฟรมแล้ว กดถ่ายได้เลย' : 'ถือนิ่งๆ กำลังซูม…');
+  } else {
+    const tips = [];
+    if (Math.abs(dx) >= .06) tips.push(dx > 0 ? 'หันขวา →' : '← หันซ้าย');
+    if (Math.abs(dy) >= .06) tips.push(dy > 0 ? 'ก้มลง ↓' : 'เงยขึ้น ↑');
+    say(tips.join('   '));
+  }
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!video.videoWidth || video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+  if (view.width !== video.videoWidth || view.height !== video.videoHeight) {
+    view.width = video.videoWidth; view.height = video.videoHeight; subject = null; zoom = goal = 1;
+  }
+  zoom += (goal - zoom) * .08;
+  const c = crop(), W = view.width, H = view.height;
+  ctx.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 2;
+  for (const i of [1,2]) {
+    ctx.beginPath(); ctx.moveTo(W*i/3, 0); ctx.lineTo(W*i/3, H);
+    ctx.moveTo(0, H*i/3); ctx.lineTo(W, H*i/3); ctx.stroke();
+  }
+  if (detector) objects = detector.detectForVideo(video, performance.now()).detections;
+  if (subject) guide();
+}
+
+$('shot').onclick = () => {
+  const c = crop(), out = document.createElement('canvas');
+  out.width = c.w; out.height = c.h;
+  out.getContext('2d').drawImage(video, c.x, c.y, c.w, c.h, 0, 0, out.width, out.height);
+  out.toBlob(async blob => {
+    const file = new File([blob], 'photo-' + Date.now() + '.jpg', {type:'image/jpeg'});
+    if (navigator.canShare?.({files:[file]})) {
+      try { await navigator.share({files:[file]}); } catch (e) {}
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+    }
+  }, 'image/jpeg', .95);
+};
+</script>
+</body>
+</html>
